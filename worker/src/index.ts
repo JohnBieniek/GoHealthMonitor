@@ -1,4 +1,4 @@
-import targets from "../../config/targets.json";
+import targets from "../../config/targets.json" with { type: "json" };
 
 type Target = (typeof targets)[number];
 type CheckResult = Target & {
@@ -11,6 +11,9 @@ type CheckResult = Target & {
 
 const snapshotKey = "status:latest";
 const alertKeyPrefix = "alert:";
+const retryKey = "alert-delivery:retry";
+const receiptKey = "alert-delivery:accepted";
+const retryDelaysMs = [15, 30, 60, 120, 240, 360].map((minutes) => minutes * 60_000);
 const mountPath = "/warden";
 const dashboardURL = "https://experiencewhimsy.com/warden/";
 
@@ -23,6 +26,35 @@ type AlertState = {
   kind: Issue["kind"];
   alertedAt: string;
 };
+
+type IssueReference = { id: string; kind: Issue["kind"] };
+type PendingDelivery = {
+  attemptId: string;
+  issues: IssueReference[];
+  attempts: number;
+  nextAttemptAt: number;
+};
+type AcceptedDelivery = {
+  attemptId: string;
+  issues: IssueReference[];
+  alertedAt: string;
+};
+
+function logAlertError(code: string, error: unknown, details: Record<string, unknown> = {}): void {
+  const errorCode = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+  console.error(JSON.stringify({
+    message: "monitor alert processing failed",
+    code,
+    error: error instanceof Error ? error.message : String(error),
+    errorCode,
+    ...details,
+  }));
+}
+
+async function saveAcceptedAlerts(env: Env, delivery: AcceptedDelivery): Promise<void> {
+  await Promise.all(delivery.issues.map((issue) => env.STATUS.put(`${alertKeyPrefix}${issue.id}`,
+    JSON.stringify({ kind: issue.kind, alertedAt: delivery.alertedAt } satisfies AlertState))));
+}
 
 async function checkTarget(target: Target): Promise<CheckResult> {
   const started = performance.now();
@@ -73,7 +105,26 @@ async function sendAlerts(env: Env, results: CheckResult[]): Promise<void> {
   }
   const threshold = Number(env.LATENCY_THRESHOLD_MS);
   const issues = results.map((result) => issueFor(result, threshold)).filter((issue): issue is Issue => issue !== null);
+  const [pending, receipt] = await Promise.all([
+    env.STATUS.get<PendingDelivery>(retryKey, "json"),
+    env.STATUS.get<AcceptedDelivery>(receiptKey, "json"),
+  ]);
+  const delivery = receipt?.attemptId === pending?.attemptId ? null : pending;
   const states = await Promise.all(results.map((result) => env.STATUS.get<AlertState>(`${alertKeyPrefix}${result.id}`, "json")));
+  const activeReceiptIssues = receipt?.issues.filter((entry) => issues.some((issue) => issue.result.id === entry.id && issue.kind === entry.kind)) ?? [];
+  if (receipt) {
+    // Repair only still-active incidents, never restoring an alert that has recovered.
+    const missing = activeReceiptIssues.filter((entry) => states[results.findIndex((result) => result.id === entry.id)]?.kind !== entry.kind);
+    await saveAcceptedAlerts(env, { ...receipt, issues: missing });
+    for (const entry of missing) {
+      states[results.findIndex((result) => result.id === entry.id)] = { kind: entry.kind, alertedAt: receipt.alertedAt };
+    }
+  }
+  const pruneReceipt = async (): Promise<void> => {
+    if (!receipt || activeReceiptIssues.length === receipt.issues.length) return;
+    if (activeReceiptIssues.length === 0) await env.STATUS.delete(receiptKey);
+    else await env.STATUS.put(receiptKey, JSON.stringify({ ...receipt, issues: activeReceiptIssues }));
+  };
   const newIssues = issues.filter((issue) => {
     const index = results.findIndex((result) => result.id === issue.result.id);
     return states[index]?.kind !== issue.kind;
@@ -82,7 +133,15 @@ async function sendAlerts(env: Env, results: CheckResult[]): Promise<void> {
   const activeIDs = new Set(issues.map((issue) => issue.result.id));
   await Promise.all(results.filter((result) => !activeIDs.has(result.id) && states[results.indexOf(result)] !== null)
     .map((result) => env.STATUS.delete(`${alertKeyPrefix}${result.id}`)));
-  if (newIssues.length === 0) return;
+  if (newIssues.length === 0) {
+    if (pending) await env.STATUS.delete(retryKey);
+    await pruneReceipt();
+    return;
+  }
+  if (delivery && Date.now() < delivery.nextAttemptAt) {
+    await pruneReceipt();
+    return;
+  }
 
   const lines = newIssues.map(({ kind, result }) => [
     `${result.name}: ${kind === "down" ? "DOWN" : "LATENCY SPIKE"}`,
@@ -98,26 +157,57 @@ async function sendAlerts(env: Env, results: CheckResult[]): Promise<void> {
     <td style="padding:8px;border-bottom:1px solid #d7ddd9">${result.latencyMs} ms</td>
   </tr>`).join("");
   const count = newIssues.length;
-  const response = await env.ALERT_EMAIL.send({
-    to: env.ALERT_TO,
-    from: { email: env.ALERT_FROM, name: "Whimsy's Warden" },
-    subject: `[Whimsy's Warden] ${count} new service alert${count === 1 ? "" : "s"}`,
-    text: `Whimsy's Warden detected ${count} new incident${count === 1 ? "" : "s"}.\n\n${lines.join("\n\n")}\n\nDashboard: ${dashboardURL}`,
-    html: `<div style="font-family:Arial,sans-serif;color:#111014"><h1 style="color:#4b0c83">Whimsy's Warden</h1>
-      <p>Detected ${count} new incident${count === 1 ? "" : "s"}.</p>
-      <table style="border-collapse:collapse;width:100%"><thead><tr><th align="left">Service</th><th align="left">Alert</th><th align="left">HTTP</th><th align="left">Latency</th></tr></thead><tbody>${rows}</tbody></table>
-      <p><a href="${dashboardURL}" style="color:#4b0c83">Open Whimsy's Warden</a></p></div>`,
-  });
-  const alertedAt = new Date().toISOString();
-  await Promise.all(newIssues.map((issue) => env.STATUS.put(`${alertKeyPrefix}${issue.result.id}`, JSON.stringify({ kind: issue.kind, alertedAt } satisfies AlertState))));
+  const attempts = (delivery?.attempts ?? 0) + 1;
+  const attemptId = crypto.randomUUID();
+  const nextAttemptAt = Date.now() + retryDelaysMs[Math.min(attempts - 1, retryDelaysMs.length - 1)];
+  const issueReferences = newIssues.map(({ kind, result }) => ({ id: result.id, kind }));
+  // Save the pending attempt first: a rejected send must not be retried every cron tick.
+  await env.STATUS.put(retryKey, JSON.stringify({
+    attemptId, issues: issueReferences, attempts, nextAttemptAt,
+  } satisfies PendingDelivery));
+  let response;
+  try {
+    response = await env.ALERT_EMAIL.send({
+      to: env.ALERT_TO,
+      from: { email: env.ALERT_FROM, name: "Whimsy's Warden" },
+      subject: `[Whimsy's Warden] ${count} new service alert${count === 1 ? "" : "s"}`,
+      text: `Whimsy's Warden detected ${count} new incident${count === 1 ? "" : "s"}.\n\n${lines.join("\n\n")}\n\nDashboard: ${dashboardURL}`,
+      html: `<div style="font-family:Arial,sans-serif;color:#111014"><h1 style="color:#4b0c83">Whimsy's Warden</h1>
+        <p>Detected ${count} new incident${count === 1 ? "" : "s"}.</p>
+        <table style="border-collapse:collapse;width:100%"><thead><tr><th align="left">Service</th><th align="left">Alert</th><th align="left">HTTP</th><th align="left">Latency</th></tr></thead><tbody>${rows}</tbody></table>
+        <p><a href="${dashboardURL}" style="color:#4b0c83">Open Whimsy's Warden</a></p></div>`,
+    });
+  } catch (error) {
+    logAlertError("ALERT_EMAIL_SEND_FAILED", error, { attempts, nextAttemptAt: new Date(nextAttemptAt).toISOString(), alerts: count });
+    await pruneReceipt();
+    return;
+  }
   console.log(JSON.stringify({ message: "monitor alerts accepted", messageId: response.messageId, alerts: count }));
+  const accepted: AcceptedDelivery = { attemptId, issues: issueReferences, alertedAt: new Date().toISOString() };
+  try {
+    // A receipt protects against duplicate mail if a later per-target state write fails.
+    await env.STATUS.put(receiptKey, JSON.stringify(accepted));
+  } catch (error) {
+    logAlertError("ALERT_RECEIPT_WRITE_FAILED", error, { accepted: true, messageId: response.messageId });
+  }
+  try {
+    await saveAcceptedAlerts(env, accepted);
+  } catch (error) {
+    logAlertError("ALERT_STATE_WRITE_FAILED", error, { accepted: true, messageId: response.messageId });
+  }
 }
 
 async function collect(env: Env, alert = false): Promise<{ checkedAt: string; results: CheckResult[] }> {
   const results = await Promise.all(targets.map((target) => checkTarget(target)));
   const snapshot = { checkedAt: new Date().toISOString(), results };
   await env.STATUS.put(snapshotKey, JSON.stringify(snapshot));
-  if (alert) await sendAlerts(env, results);
+  if (alert) {
+    try {
+      await sendAlerts(env, results);
+    } catch (error) {
+      logAlertError("ALERT_PROCESSING_FAILED", error);
+    }
+  }
   console.log(JSON.stringify({ message: "health checks complete", healthy: results.filter((item) => item.healthy).length, total: results.length }));
   return snapshot;
 }
