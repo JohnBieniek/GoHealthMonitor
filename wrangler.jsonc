@@ -14,18 +14,18 @@
     { "pattern": "experiencewhimsy.com/warden*", "zone_name": "experiencewhimsy.com" }
   ],
   "kv_namespaces": [
-    { "binding": "STATUS" }
+    { "binding": "STATUS", "id": "7834d17ade494d5db6f20d3e2c06cd35" }
   ],
   "send_email": [
     {
       "name": "ALERT_EMAIL",
-      "destination_address": "monitoring@experiencewhimsy.com",
+      "destination_address": "alerts@experiencewhimsy.com",
       "allowed_sender_addresses": ["warden@experiencewhimsy.com"]
     }
   ],
   "vars": {
     "ALERT_FROM": "warden@experiencewhimsy.com",
-    "ALERT_TO": "monitoring@experiencewhimsy.com",
+    "ALERT_TO": "alerts@experiencewhimsy.com",
     "LATENCY_THRESHOLD_MS": "500"
   },
   "triggers": {
@@ -44,7 +44,7 @@
         { "pattern": "warden-beta.experiencewhimsy.com", "custom_domain": true }
       ],
       "kv_namespaces": [
-        { "binding": "STATUS" }
+        { "binding": "STATUS", "id": "be54131eee1d47a7be737cfefe79164b" }
       ],
       "triggers": {
         "crons": []
